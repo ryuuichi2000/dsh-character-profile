@@ -49,7 +49,7 @@ const DEFAULT = {
   create: { mode: 'dossier', name: '', region: '', department: '', role: '', period: '', focus: '', material: '', dossierId: '', pickQ: '', pickOpen: false },
   pending: null,
   lastCardId: '',
-  hiddenJob: '',
+  hiddenJobs: [],
   banner: '',
 }
 const LS = 'character-profile/state/v2'
@@ -57,9 +57,11 @@ function readState() {
   try {
     const saved = JSON.parse(localStorage.getItem(LS) || 'null')
     if (!saved || typeof saved !== 'object') return null
+    const hidden = [...(Array.isArray(saved.hiddenJobs) ? saved.hiddenJobs : []), ...(saved.hiddenJob ? [saved.hiddenJob] : [])]
     return {
       ...DEFAULT,
       ...saved,
+      hiddenJobs: [...new Set(hidden)].slice(-40),
       research: { ...DEFAULT.research, ...(saved.research || {}) },
       create: { ...DEFAULT.create, ...(saved.create || {}) },
     }
@@ -73,8 +75,8 @@ function persist() {
   clearTimeout(saveTimer)
   saveTimer = setTimeout(() => {
     try {
-      const { research, create, pending, lastCardId, banner } = state
-      localStorage.setItem(LS, JSON.stringify({ research, create, pending, lastCardId, banner }))
+      const { research, create, pending, lastCardId, banner, hiddenJobs } = state
+      localStorage.setItem(LS, JSON.stringify({ research, create, pending, lastCardId, banner, hiddenJobs }))
     } catch {}
   }, 160)
 }
@@ -127,19 +129,41 @@ function pendingNote(kind) {
 }
 
 // ---------------- 后台任务 ----------------
+// 并行：资料搜集 / 画像制作 / 智能建档 可以同时发起，互不阻塞（Host 侧最多 4 个同时跑，多的自动排队）。
+// 每个任务都有自己的进度框，新任务自动叠在最上面；任务结束后逐条提示，不再共用一个待办。
 let jobs = []
+let jobLimit = 4
 let lastJobStatus = new Map()
 
 const JOB_LABEL = { queued: '排队中', running: '进行中', done: '已完成', error: '失败', canceled: '已取消' }
+const MAX_DONE_PANELS = 3
+const isActive = (j) => j.status === 'running' || j.status === 'queued'
+const kindOfJob = (j) => j.kindLabel || { research: '资料搜集', card: '画像制作', import: '智能建档' }[j.kind] || j.kind
 
-function latestJob(kind) {
-  const p = state.pending
-  if (p?.jobId) {
-    const hit = jobs.find((j) => j.id === p.jobId)
-    if (hit) return hit
-  }
-  const hit = jobs.find((j) => j.kind === kind) || null
-  return hit && hit.id !== state.hiddenJob ? hit : null
+// 要显示的进度框：正在跑 / 排队的全部显示（最新的在上面），已结束的保留最近 3 个，收起后不再显示
+function visibleJobs() {
+  const hidden = new Set(state.hiddenJobs || [])
+  const shown = jobs.filter((j) => !hidden.has(j.id))
+  return [...shown.filter(isActive), ...shown.filter((j) => !isActive(j)).slice(0, MAX_DONE_PANELS)]
+}
+
+function queuePosition(job) {
+  if (job.status !== 'queued') return 0
+  const queued = jobs.filter((j) => j.status === 'queued').sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)))
+  return queued.findIndex((j) => j.id === job.id) + 1
+}
+
+function useElapsed(job) {
+  const from = job.startedAt ? new Date(job.startedAt).getTime() : 0
+  if (!from) return ''
+  const s = Math.max(0, Math.round(((job.finishedAt ? new Date(job.finishedAt) : Date.now()) - from) / 1000))
+  return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`
+}
+
+function jobTimeText(job) {
+  if (job.status === 'queued') return '等待开始'
+  if (isActive(job)) return `已跑 ${useElapsed(job) || '00:00'}`
+  return time(job.finishedAt || job.updatedAt)
 }
 
 function clientProgress(job) {
@@ -149,74 +173,161 @@ function clientProgress(job) {
   const tau = job.kind === 'card' ? 360 : job.kind === 'import' ? 240 : 600
   return Math.max(6, Math.min(94, Math.round(8 + 86 * (1 - Math.exp(-elapsed / tau)) + Math.min(6, (job.steps || 0) * 0.2))))
 }
-function jobPanel(kind) {
-  const job = latestJob(kind)
-  if (!job) return ''
-  const elapsed = job.startedAt ? Math.max(0, Math.round((new Date(job.finishedAt || Date.now()) - new Date(job.startedAt)) / 1000)) : 0
-  const mm = `${String(Math.floor(elapsed / 60)).padStart(2, '0')}:${String(elapsed % 60).padStart(2, '0')}`
-  const running = job.status === 'running' || job.status === 'queued'
-  const result = job.resultIds?.[0]
+
+// 面板第二行：运行中给阶段，排队给等待，结束给步数汇总，避免和右上角状态重复
+function jobLine(job) {
+  if (job.status === 'queued') return '等待前面的任务结束'
+  if (job.status === 'done') return `共 ${job.steps || 0} 步完成${job.lastTool ? ` · 最后调用 ${esc(job.lastTool)}` : ''}`
+  if (job.status === 'canceled') return '已取消，没有写入新档案'
+  return `${esc(job.phase || '')}${job.steps ? ` · 第 ${job.steps} 步` : ''}${job.lastTool ? ` · ${esc(job.lastTool)}` : ''}${job.agentPreset ? ` · preset ${esc(job.agentPreset)}` : ''}`
+}
+
+function jobPanel(job) {
+  const active = isActive(job)
+  const results = job.resultIds || []
   const pct = clientProgress(job)
-  return `<div class="job-panel st-${esc(job.status)}" id="job-panel">
+  const qp = queuePosition(job)
+  const resultBtns = results
+    .slice(0, 4)
+    .map((r) => `<button class="btn sm" data-open-job-result="${esc(r.id)}" data-result-kind="${esc(r.kind)}">${results.length > 1 ? esc(`查看「${String(r.name || '').slice(0, 12)}」`) : '查看结果'}</button>`)
+    .join('')
+  return `<div class="job-panel st-${esc(job.status)}" data-job="${esc(job.id)}">
     <div class="job-top">
       <span class="job-dot"></span>
-      <span class="job-title">${esc(job.kindLabel)}${job.name ? ` · ${esc(job.name)}` : ''}</span>
-      <span class="mono job-state">${esc(JOB_LABEL[job.status] || job.status)}</span>
-      <span class="mono job-elapsed">${running ? `已跑 ${mm}` : time(job.finishedAt || job.updatedAt)}</span>
+      <span class="job-title">${esc(kindOfJob(job))}${job.name ? ` · ${esc(job.name)}` : ''}</span>
+      <span class="mono job-state">${esc(JOB_LABEL[job.status] || job.status)}${qp ? ` · 第 ${qp} 位` : ''}</span>
+      <span class="mono job-elapsed">${esc(jobTimeText(job))}</span>
     </div>
-    <div class="job-line">${esc(job.phase || '')}${job.steps ? ` · 第 ${job.steps} 步` : ''}${job.lastTool ? ` · ${esc(job.lastTool)}` : ''}${job.agentPreset ? ` · preset ${esc(job.agentPreset)}` : ''}</div>
+    <div class="job-line">${jobLine(job)}</div>
     <div class="job-progress-row">
-      <div class="job-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}" aria-label="任务进度"><i style="width:${pct}%"></i></div>
+      <div class="job-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}" aria-label="${esc(kindOfJob(job))}进度"><i style="width:${pct}%"></i></div>
       <span class="mono job-pct">约 ${pct}%</span>
     </div>
     ${job.error ? `<div class="job-error">${esc(job.error)}</div>` : ''}
-    ${job.text && !running ? `<div class="job-text">${esc(job.text.slice(0, 600))}</div>` : ''}
+    ${job.text && !active ? `<details class="job-log"><summary>最后一轮输出</summary><div class="job-text">${esc(job.text.slice(0, 600))}</div></details>` : ''}
     <div class="job-actions">
-      ${running ? `<button class="btn ghost sm" data-cancel-job="${job.id}">取消任务</button>` : ''}
-      ${result ? `<button class="btn sm" data-open-job-result="${esc(result.id)}" data-result-kind="${esc(result.kind)}">查看结果</button>` : ''}
-      ${running ? '' : `<button class="btn ghost sm" data-dismiss-job="${job.id}">收起</button>`}
-      <button class="btn ghost sm" data-refresh>刷新状态</button>
+      ${active ? `<button class="btn ghost sm" data-cancel-job="${job.id}">取消任务</button>` : ''}
+      ${resultBtns}
+      ${active ? '' : `<button class="btn ghost sm" data-dismiss-job="${job.id}">收起</button>`}
     </div>
   </div>`
 }
 
-function paintJobPanel() {
-  const kind = state.pending?.kind || (state.view === 'create' ? 'card' : state.view === 'dossiers' ? 'import' : 'research')
-  const box = $('#job-panel')
+function jobPanels(list = visibleJobs()) {
+  if (!list.length) return ''
+  const running = jobs.filter((j) => j.status === 'running').length
+  const queued = jobs.filter((j) => j.status === 'queued').length
+  const done = list.filter((j) => !isActive(j)).length
+  const parts = [running ? `${running} 个在执行` : '', queued ? `${queued} 个排队` : '', done ? `${done} 个已结束` : ''].filter(Boolean)
+  if (running + queued) parts.push(`同时最多 ${jobLimit} 个`)
+  const bar = `<div class="job-strip"><span class="mono job-strip-title">后台任务</span><span class="mono">${parts.join(' · ')}</span><button class="btn ghost sm job-strip-refresh" data-refresh>刷新</button></div>`
+  return `<div class="job-panels" id="job-panels">${bar}${list.map(jobPanel).join('')}</div>`
+}
+
+function paintJobPanels() {
+  const list = visibleJobs()
+  const sig = list
+    .map((j) => [j.id, j.status, j.steps, j.lastTool, j.phase, j.error, j.text ? 1 : 0, (j.resultIds || []).map((r) => r.id).join('+')].join(':'))
+    .join('|')
+  const box = $('#job-panels')
   if (!box) {
-    const active = jobs.some((j) => j.kind === kind && (j.status === 'running' || j.status === 'queued'))
-    if (state.pending?.jobId || active) render()
+    if (!list.length) return
+    render({ keepFocus: true })
+    const fresh = $('#job-panels')
+    if (fresh) fresh.dataset.sig = sig
     return
   }
-  const html = jobPanel(kind)
-  if (html) box.outerHTML = html
-  else box.remove()
+  if (box.dataset.sig !== sig) {
+    if (!list.length) {
+      box.remove()
+      return
+    }
+    const holder = document.createElement('div')
+    holder.innerHTML = jobPanels(list)
+    const next = holder.firstElementChild
+    if (next) {
+      next.dataset.sig = sig
+      box.replaceWith(next)
+    }
+    return
+  }
+  // 结构没变时只刷新进度条和计时，避免每 2 秒重画整块、按钮跟着闪
+  for (const j of list) {
+    const el = box.querySelector(`[data-job="${j.id}"]`)
+    if (!el) continue
+    const pct = clientProgress(j)
+    const bar = el.querySelector('.job-progress i')
+    if (bar) bar.style.width = `${pct}%`
+    const label = el.querySelector('.job-pct')
+    if (label) label.textContent = `约 ${pct}%`
+    const meta = el.querySelector('.job-elapsed')
+    if (meta) meta.textContent = jobTimeText(j)
+  }
 }
 
 async function refreshJobs() {
+  let finished = []
   try {
     const r = await fetch('api/jobs', { cache: 'no-store' }).then((x) => x.json())
     jobs = r.jobs || []
+    if (r.concurrency) jobLimit = r.concurrency
   } catch {
     jobs = []
   }
-  // 有任务刚结束：把资料库刷新一遍
-  let finished = false
+  // 逐条记录每个任务的状态变化：并行时每个任务结束都要提示，而不是只看一个待办
   for (const j of jobs) {
     const prev = lastJobStatus.get(j.id)
-    if (prev && prev !== j.status && (j.status === 'done' || j.status === 'error' || j.status === 'canceled')) finished = true
+    if (prev && prev !== j.status && !isActive(j)) finished.push(j)
     lastJobStatus.set(j.id, j.status)
   }
-  paintJobPanel()
-  if (finished) await load({ quiet: true })
+  // 有任务刚结束：先把资料库 / 画像库刷新一遍，提示和预览才拿得到新成品
+  if (finished.length) await load({ quiet: true })
+  paintJobPanels()
+  for (const job of finished) notifyJob(job)
   return jobs
 }
+
+function notifyJob(job) {
+  const label = `${kindOfJob(job)}${job.name ? ` · ${job.name}` : ''}`
+  if (job.status === 'error') return toast(`「${label}」失败：${job.error || '未知错误'}`)
+  if (job.status === 'canceled') return
+  const results = job.resultIds || []
+  if (!results.length) return toast(`「${label}」已完成，但没有新增档案；展开任务框看最后一轮输出`)
+  const cards = results.filter((r) => r.kind === 'card')
+  const dossiers = results.filter((r) => r.kind === 'dossier')
+  const parts = []
+  if (cards.length) parts.push(`${cards.map((r) => `「${r.name}」`).join('、')}的画像卡已存到人物画像库`)
+  if (dossiers.length) parts.push(`${dossiers.map((r) => `「${r.name}」`).join('、')}的资料已存到人物资料库`)
+  toast(`${parts.join('；')}（${job.steps} 步完成）`)
+  // 并行跑完几张卡时只弹最上面那张，别把用户正在看的弹层顶掉
+  if (cards.length && modal.hidden && viewer.hidden) {
+    const card = data.cards.find((c) => c.id === cards[0].id)
+    if (card) {
+      state.lastCardId = card.id
+      openCardPreview(card)
+    }
+  }
+}
+// 提示排队显示：并行任务常常同一秒结束，逐条排出来，别互相顶掉
+const toastQueue = []
+let toastTimer = 0
 function toast(text) {
+  toastQueue.push(String(text))
+  if (!toastTimer) showNextToast()
+}
+function showNextToast() {
+  const text = toastQueue.shift()
+  if (text === undefined) {
+    toastTimer = 0
+    return
+  }
   const t = $('#toast')
   t.textContent = text
   t.classList.add('show')
-  clearTimeout(toast.timer)
-  toast.timer = setTimeout(() => t.classList.remove('show'), 3200)
+  toastTimer = setTimeout(() => {
+    t.classList.remove('show')
+    toastTimer = setTimeout(showNextToast, 240)
+  }, 2600)
 }
 
 const LEVELS = ['省级', '地市级', '区县级', '其他']
@@ -269,7 +380,7 @@ function dossierRows() {
 }
 function viewDossiers() {
   return `${head('人物资料库', '人物资料库', '过去调研过的、主动上传的人物与机构档案都在这里。上传、检索、编辑、删除都在这页；人物档案可以直接拿去做画像卡。', `<button class="btn" data-upload-dossier>${icon('upload')}上传资料</button><button class="btn ghost" data-new-dossier>${icon('plus')}新建档案</button>`)}
-    ${pendingNote('import')}${jobPanel('import')}
+    ${pendingNote('import')}${jobPanels()}
     <div class="toolbar">
       <label class="search">${icon('search')}<input id="dq" type="search" placeholder="搜姓名、地区、单位，或正文里的词" value="${esc(state.q)}"></label>
       <div class="pills">${['all', ...LEVELS].map((l) => `<button class="pill" data-level="${l}" aria-pressed="${state.level === l}" title="${esc(LEVEL_HINT)}">${l === 'all' ? '全部层级' : l}</button>`).join('')}</div>
@@ -329,6 +440,7 @@ function cardTile(c) {
 function viewCards() {
   const list = data.cards.filter(cardMatches)
   return `${head('人物画像库', '人物画像库', '画像制作出的卡会自动出现在这里；也可以把别处做的卡传进来。点开可以放大看细节。', `<button class="btn" data-upload-card>${icon('upload')}上传画像卡</button><a class="btn ghost" href="#/create">${icon('create')}去做一张</a>`)}
+    ${jobPanels()}
     <div class="toolbar">
       <label class="search">${icon('search')}<input id="cq" type="search" placeholder="搜姓名、类型、地区" value="${esc(state.cardQ)}"></label>
       <div class="pills">${[['all', '全部'], ['generated', '生成'], ['uploaded', '上传']].map(([k, l]) => `<button class="pill" data-card-origin="${k}" aria-pressed="${state.cardOrigin === k}">${l}</button>`).join('')}</div>
@@ -354,10 +466,9 @@ function viewResearch() {
   const mode = f.mode === 'institution' ? 'institution' : 'person'
   const prompt = PS_PROMPTS.research({ ...f, mode })
   const ready = mode === 'institution' ? Boolean(f.org.trim()) : Boolean(f.name.trim() || f.department.trim() || f.region.trim())
-  const busy = jobs.some((j) => j.kind === 'research' && (j.status === 'running' || j.status === 'queued'))
   const people = [...new Set(data.dossiers.filter((d) => d.kind !== 'institution').map((d) => d.name))].slice(0, 8)
-  return `${head('资料搜集', '资料搜集', '查人物，或者查一个机构里的主要人物。选好检索精度，点「开始搜集」就在后台跑，不用跳对话。')}
-    ${banner()}${pendingNote('research')}${jobPanel('research')}
+  return `${head('资料搜集', '资料搜集', '查人物，或者查一个机构里的主要人物。选好检索精度，点「开始搜集」就在后台跑，不用跳对话；可以同时发起多个。')}
+    ${banner()}${pendingNote('research')}${jobPanels()}
     <div class="grid2">
       <div class="panel">
         <span class="mono">检索任务单</span>
@@ -392,12 +503,12 @@ function viewResearch() {
           <span class="mono">生成的任务 prompt</span>
           <h3>在后台执行，或复制 prompt</h3>
           <div class="actions" style="margin-top:0;margin-bottom:14px">
-            <button class="btn accent" data-start-research ${ready && !busy ? '' : 'disabled'}>${icon('arrow')}${busy ? '后台任务进行中' : '开始搜集'}</button>
+            <button class="btn accent" data-start-research ${ready ? '' : 'disabled'}>${icon('arrow')}开始搜集</button>
             <button class="btn ghost" data-copy-research>${icon('download')}复制 prompt</button>
             <button class="btn ghost" data-reset-research>重置</button>
           </div>
           <div class="prompt-box" id="prompt-out" style="margin-top:0;max-height:300px">${esc(prompt)}</div>
-          <p class="hint" style="margin-top:14px">点「开始搜集」在后台直接跑，不用跳到对话、也不用再点发送；任务结束后档案自动出现在「人物资料库」。要自己盯着改，也可以复制 prompt 到对话里发。</p>
+          <p class="hint" style="margin-top:14px">点「开始搜集」在后台直接跑，不用跳到对话、也不用再点发送；任务结束后档案自动出现在「人物资料库」。可以连续发起多个，不用等前一个跑完。要自己盯着改，也可以复制 prompt 到对话里发。</p>
         </div>
       </div>
     </div>
@@ -471,9 +582,8 @@ function viewCreate() {
   const c = state.create
   const prompt = PS_PROMPTS.card(c)
   const recent = c.mode === 'material' ? data.cards[0] : c.name.trim() ? data.cards.find((x) => x.name === c.name.trim()) || data.cards[0] : data.cards[0]
-  const busy = jobs.some((j) => j.kind === 'card' && (j.status === 'running' || j.status === 'queued'))
-  return `${head('画像制作', '画像制作', '从资料库选一位、上传一份材料，或只给一个名字。点「生成画像卡」就在后台跑，保存后自动进画像库并在这里预览。')}
-    ${banner()}${pendingNote('card')}${jobPanel('card')}
+  return `${head('画像制作', '画像制作', '从资料库选一位、上传一份材料，或只给一个名字。点「生成画像卡」就在后台跑，保存后自动进画像库并在这里预览；可以同时做多张。')}
+    ${banner()}${pendingNote('card')}${jobPanels()}
     <div class="grid2">
       <div class="panel">
         <span class="mono">画像任务</span>
@@ -518,11 +628,12 @@ function viewCreate() {
           <span class="mono">生成的任务 prompt</span>
           <h3>在后台执行，或复制 prompt</h3>
           <div class="actions" style="margin-top:0;margin-bottom:14px">
-            <button class="btn accent" data-start-card ${createReady() && !busy ? '' : 'disabled'}>${icon('create')}${busy ? '后台任务进行中' : '生成画像卡'}</button>
+            <button class="btn accent" data-start-card ${createReady() ? '' : 'disabled'}>${icon('create')}生成画像卡</button>
             <button class="btn ghost" data-copy-card>${icon('download')}复制 prompt</button>
           </div>
           <div class="prompt-box" id="card-prompt" style="margin-top:0;max-height:300px">${esc(prompt)}</div>
           <p class="hint" style="margin-top:14px">点「生成画像卡」在后台直接跑，不用跳对话、不用再点发送；保存成功后页面自动弹出预览，并提示「已存到人物画像库」。</p>
+          <p class="hint" style="margin-top:6px">可以同时做多张，不用等上一张跑完；每张卡在上方有自己的进度框。</p>
         </div>
         <div class="panel tight">
           <span class="mono">临时预览</span>
@@ -547,6 +658,7 @@ function exampleCover(e) {
 function viewExamples() {
   const list = data.examples || []
   return `${head('官方示例', '官方示例', '两份脱敏示例：一份完整人物档案、一张 1080×1440 画像卡。点「打开」看细节，点「做同款」会带着同样的检索框架去对应的工作台。')}
+    ${jobPanels()}
     <div class="examples">
       ${list
         .map(
@@ -573,22 +685,35 @@ function viewExamples() {
 const VIEWS = { dossiers: viewDossiers, cards: viewCards, research: viewResearch, create: viewCreate, examples: viewExamples }
 const route = () => (location.hash.replace(/^#\/?/, '') || 'dossiers').split('?')[0]
 
+// 记下正在输入的控件：后台任务结束时页面会整页重绘，别让光标和选中的位置丢掉
+function focusTarget(el) {
+  if (!el || !el.closest || !el.closest('#app')) return null
+  let sel = ''
+  if (el.id) sel = `#${el.id}`
+  else if (el.dataset?.r) sel = `[data-r="${el.dataset.r}"]`
+  else if (el.dataset?.c) sel = `[data-c="${el.dataset.c}"]`
+  if (!sel) return null
+  let pos = null
+  try {
+    pos = el.selectionStart
+  } catch {}
+  return { sel, pos }
+}
+
 function render({ keepFocus } = {}) {
   if (!data) return
   const view = VIEWS[route()] ? route() : 'dossiers'
   state.view = view
   $$('.nav a').forEach((a) => a.classList.toggle('on', a.dataset.view === view))
-  const active = document.activeElement
-  const focusId = keepFocus && active && (active.id === 'dq' || active.id === 'cq' || active.id === 'pq') ? active.id : null
-  const caret = focusId ? active.selectionStart : null
+  const keep = keepFocus ? focusTarget(document.activeElement) : null
   $('#app').innerHTML = VIEWS[view]()
   document.title = `人物情报库 · ${({ dossiers: '人物资料库', cards: '人物画像库', research: '资料搜集', create: '画像制作', examples: '官方示例' })[view]}`
-  if (focusId) {
-    const el = $(`#${focusId}`)
+  if (keep) {
+    const el = $('#app').querySelector(keep.sel)
     if (el) {
       el.focus()
       try {
-        el.setSelectionRange(caret, caret)
+        if (keep.pos !== null && keep.pos !== undefined) el.setSelectionRange(keep.pos, keep.pos)
       } catch {}
     }
   }
@@ -608,16 +733,15 @@ addEventListener('message', (e) => {
   if (e.data.type === 'character-profile:start-failed') toast(`没能开新对话：${e.data.message}`)
 })
 
+// 发起后台任务：不再检查「同类任务是否在跑」，并行发起时每个任务各有一个进度框
+let startingJob = false
 function startJob(kind, name, prompt) {
-  if (jobs.some((j) => j.kind === kind && (j.status === 'running' || j.status === 'queued'))) {
-    toast('这类任务还有一个在跑，等它结束或先取消')
-    return
-  }
+  if (startingJob) return toast('上一个任务还在提交，稍等一下')
+  startingJob = true
+  const guard = setTimeout(() => {
+    startingJob = false
+  }, 15000)
   const at = new Date().toISOString()
-  state.pending = { kind, name, at, background: true, jobId: '' }
-  state.hiddenJob = ''
-  persist()
-  render()
   fetch('api/jobs', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ kind, name, prompt }) })
     .then(async (res) => {
       if (!res.ok) throw new Error(`后台接口不可用（HTTP ${res.status}）`)
@@ -625,12 +749,12 @@ function startJob(kind, name, prompt) {
     })
     .then(async (r) => {
       if (!r.ok) throw new Error(r.error || '后台执行器不可用')
-      state.pending.jobId = r.job.id
-      persist()
-      toast('已在后台开始，不用等在这里；完成后会自动入库')
       lastJobStatus.set(r.job.id, r.job.status)
       await refreshJobs()
-      render()
+      const active = jobs.filter(isActive).length
+      toast(`已加入后台任务${active > 1 ? `（当前共 ${active} 个任务）` : ''}，完成后自动入库`)
+      // Host 侧几毫秒内就会把 queued 翻成 running，再补一次刷新，别让进度框停在「排队中」
+      setTimeout(refreshJobs, 900)
     })
     .catch((e) => {
       // 后台执行器不可用时退回旧路径：开一个新对话并填好 prompt
@@ -640,49 +764,26 @@ function startJob(kind, name, prompt) {
       toast(opened ? `后台执行没启动（${e.message}），已在新对话里填好任务` : '已复制 prompt，粘贴到对话里就能用')
       render()
     })
+    .finally(() => {
+      clearTimeout(guard)
+      startingJob = false
+    })
 }
 
-// 回到页面时看有没有新东西入库
+// 回到页面时看有没有新东西入库：后台任务由任务面板逐条负责，这里只处理退回「开新对话」的旧路径
 function checkPending() {
   const p = state.pending
   if (!p || !data) return
-  // 超过 3 小时就当作放弃了，免得一直轮询
-  if (Date.now() - new Date(p.at).getTime() > 3 * 3600 * 1000) {
+  if (p.background) {
+    // 旧版本留下的后台待办：结果已经由 refreshJobs() 按任务逐条提示，这里清掉即可
     state.pending = null
     persist()
     return
   }
-  if (p.jobId) {
-    const job = jobs.find((j) => j.id === p.jobId)
-    if (!job) {
-      // Host 重启后任务表会清空；超过 10 分钟还没有这条任务就当作丢了
-      if (Date.now() - new Date(p.at).getTime() > 10 * 60 * 1000) {
-        state.pending = null
-        persist()
-      }
-      return
-    }
-    if (job.status === 'done') {
-      const first = job.resultIds?.[0]
-      state.pending = null
-      persist()
-      if (first?.kind === 'card') {
-        const card = data.cards.find((c) => c.id === first.id)
-        if (card) {
-          state.lastCardId = card.id
-          toast(`「${card.name}」的画像卡已存到人物画像库`)
-          openCardPreview(card)
-        }
-      } else if (first) {
-        toast(`「${first.name}」的资料已存到人物资料库（${job.steps} 步完成）`)
-      } else {
-        toast('任务完成，但没有新增档案；点任务面板里的「查看结果」看日志')
-      }
-    } else if (job.status === 'error' || job.status === 'canceled') {
-      state.pending = null
-      persist()
-      toast(job.status === 'error' ? `后台任务失败：${job.error || '未知错误'}` : '后台任务已取消')
-    }
+  // 超过 3 小时就当作放弃了，免得一直轮询
+  if (Date.now() - new Date(p.at).getTime() > 3 * 3600 * 1000) {
+    state.pending = null
+    persist()
     return
   }
   const at = p.at
@@ -989,9 +1090,9 @@ document.addEventListener('click', async (e) => {
     return
   }
   if (b.dataset.dismissJob) {
-    state.hiddenJob = b.dataset.dismissJob
+    state.hiddenJobs = [...new Set([...(state.hiddenJobs || []), b.dataset.dismissJob])].slice(-40)
     persist()
-    paintJobPanel()
+    paintJobPanels()
     return
   }
   if (b.dataset.openJobResult) {
@@ -1258,13 +1359,13 @@ function updateResearchPreview() {
   const hint = $('#precision-hint')
   if (hint) hint.textContent = precisionHint(f, mode)
   const start = $('[data-start-research]')
-  if (start) start.disabled = jobs.some((j) => j.kind === 'research' && (j.status === 'running' || j.status === 'queued')) || (mode === 'institution' ? !f.org.trim() : !(f.name.trim() || f.department.trim() || f.region.trim()))
+  if (start) start.disabled = mode === 'institution' ? !f.org.trim() : !(f.name.trim() || f.department.trim() || f.region.trim())
 }
 function updateCardPrompt() {
   const out = $('#card-prompt')
   if (out) out.textContent = PS_PROMPTS.card(state.create)
   const start = $('[data-start-card]')
-  if (start) start.disabled = jobs.some((j) => j.kind === 'card' && (j.status === 'running' || j.status === 'queued')) || !createReady()
+  if (start) start.disabled = !createReady()
 }
 
 document.addEventListener('input', (e) => {
@@ -1332,11 +1433,10 @@ document.addEventListener('visibilitychange', () => {
   load({ quiet: true })
   refreshJobs()
 })
-// 后台任务：页面开着时 2 秒刷新一次状态，不重新渲染整个表单
+// 后台任务：页面开着时 2 秒刷新一次状态，不重新渲染整个表单；并行时同时刷新所有任务
 setInterval(() => {
   if (document.visibilityState !== 'visible') return
-  const busy = state.pending?.jobId || jobs.some((j) => j.status === 'running' || j.status === 'queued')
-  if (busy) refreshJobs()
+  if (jobs.some(isActive) || state.pending) refreshJobs()
 }, 2000)
 // 旧路径（开新对话）仍然靠 catalog 轮询
 setInterval(() => {

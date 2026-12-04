@@ -242,6 +242,9 @@ const mockRunner = {
       job.finishedAt = new Date().toISOString()
       job.updatedAt = job.finishedAt
       job.text = '（本地预览的模拟结果，真实任务会在这里给出覆盖度和缺口说明。）'
+      // 给画像任务挂一张已有的卡，方便预览「逐任务提示 + 自动弹预览」这条路径
+      const latest = listCards()[0]
+      if (job.kind === 'card' && latest) job.resultIds = [{ id: latest.id, kind: 'card', name: latest.name }]
     }, 7000)
     return { ...job }
   },

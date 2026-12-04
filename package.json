@@ -1,7 +1,7 @@
 {
   "name": "dsh-character-profile",
-  "version": "0.6.4",
-  "description": "人物情报库 · DeepSeek Harness 插件：人物资料库、人物画像库、资料搜集与画像制作。内置「人物资料搜集」与「人物画像卡」两个 skill，检索到的档案和生成的克莱因蓝 1080×1440 画像卡都收在侧栏里。",
+  "version": "0.7.0",
+  "description": "人物情报库 · DeepSeek Harness 插件：人物资料库、人物画像库、资料搜集与画像制作。资料搜集和画像制作支持并行，每个任务各有独立进度框。内置「人物资料搜集」与「人物画像卡」两个 skill，检索到的档案和生成的克莱因蓝 1080×1440 画像卡都收在侧栏里。",
   "type": "module",
   "main": "lib/index.js",
   "exports": {
